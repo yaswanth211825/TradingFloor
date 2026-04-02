@@ -2149,3 +2149,23 @@ class TelegramBotService:
 
 # Create global instance
 telegram_bot_service = TelegramBotService()
+
+
+def get_telegram_bot() -> TelegramBotService:
+    """Compatibility helper for legacy module-level access."""
+    return telegram_bot_service
+
+
+def init_bot_sync(token: str, _unused: object = None) -> tuple[bool, str]:
+    """Compatibility wrapper for older scripts/tests."""
+    return telegram_bot_service.initialize_bot_sync(token)
+
+
+def start_bot_sync() -> tuple[bool, str]:
+    """Compatibility wrapper for older scripts/tests."""
+    return telegram_bot_service.start_bot()
+
+
+def stop_bot_sync() -> tuple[bool, str]:
+    """Compatibility wrapper for older scripts/tests."""
+    return telegram_bot_service.stop_bot()

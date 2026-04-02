@@ -9,6 +9,7 @@ openalgo.db
 .flaskenv
 *.pyc
 __pycache__/
+.pytest_cache/
 instance/
 .DS_Store
 Thumbs.db
@@ -38,6 +39,15 @@ tmp/
 *.tmp
 checkpoint.txt
 checkpoints.json
+
+# Runtime service logs and local Telegram session
+log/services/
+telegram_listener/session_name.session
+telegram_listener/session_name.session-journal
+
+# Test caches / local test artifacts
+test/__pycache__/
+test/sandbox/__pycache__/
 
 
 # Strategy encryption key

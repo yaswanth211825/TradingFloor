@@ -12,15 +12,19 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["APP_KEY"] = "test-key"
 
-# Monkey patch for eventlet simulation
-import eventlet
-
-eventlet.monkey_patch()
+# Monkey patch for eventlet simulation when available
+try:
+    import eventlet
+except ImportError:  # pragma: no cover - optional test dependency
+    eventlet = None
+else:
+    eventlet.monkey_patch()
 
 # Now import the service, it will see the patched environment
 from services.telegram_bot_service import TelegramBotService
 
 
+@unittest.skipIf(eventlet is None, "eventlet is not installed")
 class TestTelegramBotStartup(unittest.TestCase):
     def setUp(self):
         """Set up mocks for database and external API calls."""

@@ -5,7 +5,12 @@ load_and_check_env_variables()
 
 import os
 import re
+import subprocess
 import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
 
 # Print startup banner EARLY (before heavy imports) so user sees immediate feedback
 if __name__ == "__main__":
@@ -169,6 +174,7 @@ from blueprints.system_permissions import (
     system_permissions_bp,  # Import the system permissions blueprint
 )
 from blueprints.telegram import telegram_bp  # Import the telegram blueprint
+from blueprints.telegram_signals import telegram_signals_bp  # Import the telegram signals blueprint
 from blueprints.traffic import traffic_bp  # Import the traffic blueprint
 from blueprints.tv_json import tv_json_bp
 from blueprints.websocket_example import websocket_bp  # Import the websocket example blueprint
@@ -179,6 +185,7 @@ from database.analyzer_db import init_db as ensure_analyzer_tables_exists
 from database.apilog_db import init_db as ensure_api_log_tables_exists
 from database.auth_db import init_db as ensure_auth_tables_exists
 from database.chartink_db import init_db as ensure_chartink_tables_exists
+from database.telegram_signals_db import init_db as ensure_telegram_signals_tables_exists
 from database.flow_db import init_db as ensure_flow_tables_exists
 from database.historify_db import init_database as ensure_historify_tables_exists
 from database.latency_db import init_latency_db as ensure_latency_tables_exists
@@ -214,6 +221,270 @@ from websocket_proxy.app_integration import start_websocket_proxy
 
 # Initialize logger
 logger = get_logger(__name__)
+
+APP_MANAGED_SERVICES = {}
+APP_MANAGED_SERVICE_LOCK = threading.Lock()
+APP_MANAGED_SERVICE_LOG_DIR = Path("log") / "services"
+
+
+def _env_flag(name: str, default: str = "TRUE") -> bool:
+    return os.getenv(name, default).strip().lower() in ("true", "1", "t", "yes", "y", "on")
+
+
+def _is_primary_runtime_process() -> bool:
+    flask_debug = os.getenv("FLASK_DEBUG", "False").lower() in ("true", "1", "t")
+    return not (flask_debug and os.environ.get("WERKZEUG_RUN_MAIN") != "true")
+
+
+def _read_log_tail(log_path: Path, max_lines: int = 20) -> str:
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as log_file:
+            lines = log_file.readlines()
+        return "".join(lines[-max_lines:]).strip()
+    except Exception:
+        return ""
+
+
+def _build_managed_service_env() -> dict:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env.setdefault("OPENALGO_HOST", os.getenv("HOST_SERVER", "http://127.0.0.1:5000"))
+    env.setdefault("OPENALGO_DB_PATH", str(Path("db") / "openalgo.db"))
+
+    openalgo_api_key = env.get("OPENALGO_APIKEY") or env.get("OPENALGO_API_KEY")
+    if openalgo_api_key:
+        env["OPENALGO_APIKEY"] = openalgo_api_key
+
+    return env
+
+
+def _validate_telegram_listener_autostart() -> tuple[bool, list[str]]:
+    issues = []
+    required_vars = [
+        "TELEGRAM_API_ID",
+        "TELEGRAM_API_HASH",
+        "TELEGRAM_PHONE",
+        "GROUP_ENTITY_NAME",
+    ]
+
+    for var_name in required_vars:
+        value = os.getenv(var_name, "").strip()
+        if not value:
+            issues.append(f"{var_name} is missing in .env")
+
+    strict_template_enabled = _env_flag("STRICT_TEMPLATE_ENABLED", "FALSE")
+    ai_provider = os.getenv("AI_PROVIDER", "GEMINI").strip().upper()
+    if not strict_template_enabled:
+        if ai_provider == "OPENAI":
+            if not os.getenv("OPENAI_API_KEY", "").strip():
+                issues.append("OPENAI_API_KEY is missing for AI_PROVIDER=OPENAI")
+        elif ai_provider == "GEMINI":
+            if not os.getenv("GEMINI_API_KEY", "").strip():
+                issues.append("GEMINI_API_KEY is missing for AI_PROVIDER=GEMINI")
+        else:
+            issues.append(f"AI_PROVIDER={ai_provider} is not supported")
+
+    openalgo_api_key = os.getenv("OPENALGO_API_KEY", "").strip()
+    if not openalgo_api_key or openalgo_api_key.startswith("PASTE_"):
+        issues.append("OPENALGO_API_KEY is missing or still using a placeholder value")
+
+    session_file = Path("telegram_listener") / "session_name.session"
+    if not session_file.exists():
+        issues.append(
+            f"Telegram session file not found at {session_file}. "
+            "Run telegram_listener/listener.py once interactively to authorize Telegram first."
+        )
+
+    return len(issues) == 0, issues
+
+
+def bootstrap_telegram_session_if_needed() -> None:
+    if not _env_flag("AUTO_START_TELEGRAM_LISTENER", "TRUE"):
+        return
+    if not _is_primary_runtime_process():
+        return
+
+    session_file = Path("telegram_listener") / "session_name.session"
+    if session_file.exists():
+        return
+
+    required_vars = ["TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_PHONE"]
+    missing_vars = [var_name for var_name in required_vars if not os.getenv(var_name, "").strip()]
+    if missing_vars:
+        logger.error(
+            "Telegram interactive login skipped because required variables are missing: %s",
+            ", ".join(missing_vars),
+        )
+        return
+
+    if not sys.stdin or not sys.stdin.isatty():
+        logger.error(
+            "Telegram interactive login skipped because app.py is not attached to a TTY. "
+            "Run app.py directly in a terminal to enter the OTP once."
+        )
+        return
+
+    logger.info(
+        "No Telegram session found. Starting one-time interactive Telegram login in this terminal."
+    )
+
+    try:
+        import asyncio
+        from telegram_listener.listener import ensure_session_interactive
+
+        asyncio.run(ensure_session_interactive())
+        logger.info("Telegram session saved. Future app.py starts will reuse it without OTP.")
+    except Exception as e:
+        logger.error(f"Telegram interactive login failed: {e}")
+
+
+def _validate_telegram_tracker_autostart() -> tuple[bool, list[str]]:
+    issues = []
+
+    tracker_script = Path("strategies") / "telegram_signal_tracker.py"
+    if not tracker_script.exists():
+        issues.append(f"Tracker script not found at {tracker_script}")
+
+    openalgo_api_key = os.getenv("OPENALGO_APIKEY") or os.getenv("OPENALGO_API_KEY", "")
+    if not openalgo_api_key.strip() or openalgo_api_key.startswith("PASTE_"):
+        issues.append("OPENALGO_APIKEY / OPENALGO_API_KEY is missing or still using a placeholder value")
+
+    db_path = os.getenv("OPENALGO_DB_PATH", str(Path("db") / "openalgo.db"))
+    db_file = Path(db_path)
+    if not db_file.is_absolute():
+        db_file = Path.cwd() / db_file
+    if not db_file.exists():
+        issues.append(f"OpenAlgo database not found at {db_file}")
+
+    return len(issues) == 0, issues
+
+
+def _watch_managed_service(service_name: str) -> None:
+    with APP_MANAGED_SERVICE_LOCK:
+        service_info = APP_MANAGED_SERVICES.get(service_name)
+        if not service_info:
+            return
+        process = service_info["process"]
+        log_path = service_info["log_path"]
+        log_handle = service_info.get("log_handle")
+
+    return_code = process.wait()
+    if log_handle and not log_handle.closed:
+        try:
+            log_handle.flush()
+            log_handle.close()
+        except Exception:
+            pass
+    log_tail = _read_log_tail(log_path)
+
+    with APP_MANAGED_SERVICE_LOCK:
+        APP_MANAGED_SERVICES.pop(service_name, None)
+
+    if return_code == 0:
+        logger.warning(f"{service_name} stopped unexpectedly with exit code 0")
+    elif return_code == -2:
+        logger.info(f"{service_name} stopped during application shutdown (SIGINT)")
+    else:
+        logger.error(f"{service_name} stopped with exit code {return_code}")
+
+    if log_tail and return_code != -2:
+        logger.error(f"{service_name} recent log output:\n{log_tail}")
+
+
+def _start_managed_python_service(service_name: str, script_path: Path) -> tuple[bool, str]:
+    with APP_MANAGED_SERVICE_LOCK:
+        existing = APP_MANAGED_SERVICES.get(service_name)
+        if existing and existing["process"].poll() is None:
+            return True, f"{service_name} already running (PID {existing['process'].pid})"
+
+    APP_MANAGED_SERVICE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = APP_MANAGED_SERVICE_LOG_DIR / f"{service_name}_{timestamp}.log"
+
+    env = _build_managed_service_env()
+    cmd = [sys.executable, "-u", str(script_path.resolve())]
+
+    try:
+        log_handle = open(log_path, "w", encoding="utf-8", buffering=1)
+        log_handle.write(f"=== {service_name} started at {datetime.now().isoformat()} ===\n")
+        log_handle.write(f"=== Command: {' '.join(cmd)} ===\n\n")
+        log_handle.flush()
+    except Exception as e:
+        return False, f"Could not create log file for {service_name}: {e}"
+
+    try:
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(Path.cwd()),
+            env=env,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    except Exception as e:
+        log_handle.close()
+        return False, f"Could not start {service_name}: {e}"
+
+    with APP_MANAGED_SERVICE_LOCK:
+        APP_MANAGED_SERVICES[service_name] = {
+            "process": process,
+            "log_path": log_path,
+            "log_handle": log_handle,
+        }
+
+    watcher = threading.Thread(target=_watch_managed_service, args=(service_name,), daemon=True)
+    watcher.start()
+
+    time.sleep(2)
+    if process.poll() is not None:
+        log_handle.close()
+        with APP_MANAGED_SERVICE_LOCK:
+            APP_MANAGED_SERVICES.pop(service_name, None)
+        tail = _read_log_tail(log_path)
+        message = f"{service_name} exited during startup with code {process.returncode}. Log: {log_path}"
+        if tail:
+            message = f"{message}\n{tail}"
+        return False, message
+
+    return True, f"{service_name} running (PID {process.pid}) log={log_path}"
+
+
+def start_app_managed_services() -> None:
+    if not _is_primary_runtime_process():
+        logger.debug("Skipping app-managed background services in Flask reloader parent process")
+        return
+
+    services = []
+    if _env_flag("AUTO_START_TELEGRAM_LISTENER", "TRUE"):
+        services.append(
+            (
+                "telegram_listener",
+                Path("telegram_listener") / "listener.py",
+                _validate_telegram_listener_autostart,
+            )
+        )
+    if _env_flag("AUTO_START_TELEGRAM_TRACKER", "TRUE"):
+        services.append(
+            (
+                "telegram_signal_tracker",
+                Path("strategies") / "telegram_signal_tracker.py",
+                _validate_telegram_tracker_autostart,
+            )
+        )
+
+    for service_name, script_path, validator in services:
+        ok, issues = validator()
+        if not ok:
+            logger.error(f"{service_name} auto-start skipped:")
+            for issue in issues:
+                logger.error(f"  - {issue}")
+            continue
+
+        success, message = _start_managed_python_service(service_name, script_path)
+        if success:
+            logger.info(message)
+        else:
+            logger.error(message)
 
 
 def create_app():
@@ -347,6 +618,7 @@ def create_app():
     app.register_blueprint(pnltracker_bp)  # Register PnL tracker blueprint
     app.register_blueprint(python_strategy_bp)  # Register Python strategy blueprint
     app.register_blueprint(telegram_bp)  # Register Telegram blueprint
+    app.register_blueprint(telegram_signals_bp)  # Register Telegram Signals blueprint
     app.register_blueprint(security_bp)  # Register Security blueprint
     app.register_blueprint(sandbox_bp)  # Register Sandbox blueprint
     app.register_blueprint(playground_bp)  # Register API playground blueprint
@@ -369,6 +641,7 @@ def create_app():
     with app.app_context():
         # Exempt webhook endpoints from CSRF protection
         csrf.exempt(app.view_functions["chartink_bp.webhook"])
+        csrf.exempt(app.view_functions["telegram_signals_bp.webhook"])
         csrf.exempt(app.view_functions["strategy_bp.webhook"])
         csrf.exempt(app.view_functions["flow.trigger_webhook"])
         csrf.exempt(app.view_functions["flow.trigger_webhook_with_symbol"])
@@ -590,6 +863,7 @@ def setup_environment(app):
                 ("Analyzer DB", ensure_analyzer_tables_exists),
                 ("Settings DB", ensure_settings_tables_exists),
                 ("Chartink DB", ensure_chartink_tables_exists),
+                ("Telegram Signals DB", ensure_telegram_signals_tables_exists),
                 ("Traffic Logs DB", ensure_traffic_logs_exists),
                 ("Latency DB", ensure_latency_tables_exists),
                 ("Strategy DB", ensure_strategy_tables_exists),
@@ -737,6 +1011,11 @@ def setup_environment(app):
             except Exception as e:
                 logger.error(f"Error auto-starting Telegram bot: {e}")
 
+            try:
+                start_app_managed_services()
+            except Exception as e:
+                logger.exception(f"Error starting app-managed background services: {e}")
+
     threading.Thread(target=_init_databases_and_schedulers, daemon=True).start()
 
 
@@ -824,6 +1103,10 @@ if __name__ == "__main__":
     host_ip = os.getenv("FLASK_HOST_IP", "127.0.0.1")
     port = int(os.getenv("FLASK_PORT", 5000))
     debug = os.getenv("FLASK_DEBUG", "False").lower() in ("true", "1", "t")
+    flask_env = os.getenv("FLASK_ENV", "development").lower()
+    allow_unsafe_werkzeug = flask_env != "production"
+
+    bootstrap_telegram_session_if_needed()
 
     # Start ngrok tunnel if enabled
     should_start_ngrok = True
@@ -844,4 +1127,11 @@ if __name__ == "__main__":
             "*.bak",
         ]
     }
-    socketio.run(app, host=host_ip, port=port, debug=debug, reloader_options=reloader_options)
+    socketio.run(
+        app,
+        host=host_ip,
+        port=port,
+        debug=debug,
+        reloader_options=reloader_options,
+        allow_unsafe_werkzeug=allow_unsafe_werkzeug,
+    )

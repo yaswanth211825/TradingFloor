@@ -166,7 +166,7 @@ def get_pending_order_by_id(order_id):
         return None
 
 
-def approve_pending_order(order_id, approved_by, user_id):
+def approve_pending_order(order_id, approved_by, user_id=None):
     """
     Approve a pending order with IST timestamp
 
@@ -179,9 +179,11 @@ def approve_pending_order(order_id, approved_by, user_id):
         bool: True if successful, False otherwise
     """
     try:
-        pending_order = PendingOrder.query.filter_by(
-            id=order_id, user_id=user_id, status="pending"
-        ).first()
+        filters = {"id": order_id, "status": "pending"}
+        if user_id is not None:
+            filters["user_id"] = user_id
+
+        pending_order = PendingOrder.query.filter_by(**filters).first()
 
         if pending_order:
             pending_order.status = "approved"
@@ -204,7 +206,7 @@ def approve_pending_order(order_id, approved_by, user_id):
         return False
 
 
-def reject_pending_order(order_id, reason, rejected_by, user_id):
+def reject_pending_order(order_id, reason, rejected_by, user_id=None):
     """
     Reject a pending order with IST timestamp
 
@@ -218,9 +220,11 @@ def reject_pending_order(order_id, reason, rejected_by, user_id):
         bool: True if successful, False otherwise
     """
     try:
-        pending_order = PendingOrder.query.filter_by(
-            id=order_id, user_id=user_id, status="pending"
-        ).first()
+        filters = {"id": order_id, "status": "pending"}
+        if user_id is not None:
+            filters["user_id"] = user_id
+
+        pending_order = PendingOrder.query.filter_by(**filters).first()
 
         if pending_order:
             pending_order.status = "rejected"
@@ -244,7 +248,7 @@ def reject_pending_order(order_id, reason, rejected_by, user_id):
         return False
 
 
-def delete_pending_order(order_id, user_id):
+def delete_pending_order(order_id, user_id=None):
     """
     Delete a pending order (only if not in pending status)
 
@@ -256,7 +260,11 @@ def delete_pending_order(order_id, user_id):
         bool: True if successful, False otherwise
     """
     try:
-        pending_order = PendingOrder.query.filter_by(id=order_id, user_id=user_id).first()
+        filters = {"id": order_id}
+        if user_id is not None:
+            filters["user_id"] = user_id
+
+        pending_order = PendingOrder.query.filter_by(**filters).first()
 
         if pending_order:
             if pending_order.status == "pending":

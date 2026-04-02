@@ -13,45 +13,45 @@ from services.telegram_bot_service import (
     stop_bot_sync,
 )
 
-# Get config
-config = get_bot_config()
 
-if not config.get("token"):
-    print("[ERROR] No bot token configured")
-    exit(1)
+def main():
+    config = get_bot_config()
 
-print(f"[INFO] Bot token found: {config['token'][:10]}...")
+    bot_token = config.get("bot_token") or config.get("token")
+    if not bot_token:
+        print("[ERROR] No bot token configured")
+        raise SystemExit(1)
 
-# Initialize bot
-print("[INFO] Initializing bot...")
-success, message = init_bot_sync(config["token"], None)
+    print(f"[INFO] Bot token found: {bot_token[:10]}...")
 
-if not success:
-    print(f"[ERROR] Failed to initialize: {message}")
-    exit(1)
+    print("[INFO] Initializing bot...")
+    success, message = init_bot_sync(bot_token, None)
+    if not success:
+        print(f"[ERROR] Failed to initialize: {message}")
+        raise SystemExit(1)
 
-print(f"[OK] {message}")
-
-# Start bot
-print("[INFO] Starting bot in polling mode...")
-success, message = start_bot_sync()
-
-if not success:
-    print(f"[ERROR] Failed to start: {message}")
-    exit(1)
-
-print(f"[OK] {message}")
-
-# Check status
-bot = get_telegram_bot()
-print(f"[STATUS] Bot running: {bot.is_running}")
-
-# Keep running for testing
-print("[INFO] Bot is running. Press Ctrl+C to stop.")
-try:
-    while True:
-        time.sleep(1)
-except KeyboardInterrupt:
-    print("\n[INFO] Stopping bot...")
-    success, message = stop_bot_sync()
     print(f"[OK] {message}")
+
+    print("[INFO] Starting bot in polling mode...")
+    success, message = start_bot_sync()
+    if not success:
+        print(f"[ERROR] Failed to start: {message}")
+        raise SystemExit(1)
+
+    print(f"[OK] {message}")
+
+    bot = get_telegram_bot()
+    print(f"[STATUS] Bot running: {bot.is_running}")
+
+    print("[INFO] Bot is running. Press Ctrl+C to stop.")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\n[INFO] Stopping bot...")
+        success, message = stop_bot_sync()
+        print(f"[OK] {message}")
+
+
+if __name__ == "__main__":
+    main()
